@@ -1,0 +1,72 @@
+[
+  {
+    "name": "Baja Designs",
+    "base_url": "https://www.bajadesigns.com",
+    "search_url_template": "https://www.bajadesigns.com/search?q={query}",
+    "product_page_hint": "/products/",
+    "type": "manufacturer"
+  },
+  {
+    "name": "SSBC-USA",
+    "base_url": "https://ssbc-usa.com",
+    "search_url_template": "https://ssbc-usa.com/search?q={query}",
+    "product_page_hint": "/products/",
+    "type": "manufacturer"
+  },
+  {
+    "name": "Bilstein",
+    "base_url": "https://www.bilstein.com",
+    "search_url_template": "https://www.bilstein.com/us/en/search?text={query}",
+    "product_page_hint": "/products/",
+    "type": "manufacturer"
+  },
+  {
+    "name": "Fox Racing",
+    "base_url": "https://www.ridefox.com",
+    "search_url_template": "https://www.ridefox.com/search.php?s={query}",
+    "product_page_hint": "/product.php",
+    "type": "manufacturer"
+  },
+  {
+    "name": "KC HiLiTES",
+    "base_url": "https://www.kchilites.com",
+    "search_url_template": "https://www.kchilites.com/search?q={query}",
+    "product_page_hint": "/products/",
+    "type": "manufacturer"
+  },
+  {
+    "name": "Rigid Industries",
+    "base_url": "https://www.rigidindustries.com",
+    "search_url_template": "https://www.rigidindustries.com/search?q={query}",
+    "product_page_hint": "/products/",
+    "type": "manufacturer"
+  },
+  {
+    "name": "XtremeDiesel",
+    "base_url": "https://www.xtremediesel.com",
+    "search_url_template": "https://www.xtremediesel.com/xtreme-diesel-performance-xdp-search?q={query}",
+    "product_page_hint": "",
+    "type": "competitor"
+  },
+  {
+    "name": "Summit Racing",
+    "base_url": "https://www.summitracing.com",
+    "search_url_template": "https://www.summitracing.com/search/keyword/{query}",
+    "product_page_hint": "/parts/",
+    "type": "competitor"
+  },
+  {
+    "name": "4WheelParts",
+    "base_url": "https://www.4wheelparts.com",
+    "search_url_template": "https://www.4wheelparts.com/search?keywords={query}",
+    "product_page_hint": "/p/",
+    "type": "competitor"
+  },
+  {
+    "name": "RealTruck",
+    "base_url": "https://www.realtruck.com",
+    "search_url_template": "https://www.realtruck.com/search/?text={query}",
+    "product_page_hint": "/p/",
+    "type": "competitor"
+  }
+]
