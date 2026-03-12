@@ -18,13 +18,13 @@ def find_and_load_price_sheet(price_sheet_folder, manufacturer):
         manufacturer: Manufacturer name to search for
 
     Returns:
-        pandas DataFrame or None if not found
+        (pandas DataFrame or None, file_path or None)
     """
     # Look for files matching the manufacturer name
     matching_files = []
 
     if not os.path.exists(price_sheet_folder):
-        return None
+        return None, None
 
     for filename in os.listdir(price_sheet_folder):
         # Check if filename starts with manufacturer name
@@ -44,7 +44,7 @@ def find_and_load_price_sheet(price_sheet_folder, manufacturer):
             ]
         )
         if not file_path:
-            return None
+            return None, None
         return _load_price_sheet_file(file_path)
 
     elif len(matching_files) == 1:
@@ -64,7 +64,7 @@ def find_and_load_price_sheet(price_sheet_folder, manufacturer):
             ]
         )
         if not file_path:
-            return None
+            return None, None
         return _load_price_sheet_file(file_path)
 
 
@@ -76,7 +76,7 @@ def _load_price_sheet_file(file_path):
         file_path: Path to the file
 
     Returns:
-        pandas DataFrame or None on error
+        (pandas DataFrame or None, file_path) on error returns (None, None)
     """
     try:
         ext = os.path.splitext(file_path)[1].lower()
@@ -86,7 +86,7 @@ def _load_price_sheet_file(file_path):
             for encoding in ['utf-8', 'latin-1', 'cp1252']:
                 try:
                     df = pd.read_csv(file_path, encoding=encoding)
-                    return df
+                    return df, file_path
                 except UnicodeDecodeError:
                     continue
             # If all encodings fail
@@ -94,14 +94,14 @@ def _load_price_sheet_file(file_path):
 
         elif ext in ['.xlsx', '.xls']:
             df = pd.read_excel(file_path)
-            return df
+            return df, file_path
 
         else:
             raise ValueError(f"Unsupported file format: {ext}")
 
     except Exception as e:
         messagebox.showerror("Error Loading Price Sheet", f"Failed to load {file_path}:\n{str(e)}")
-        return None
+        return None, None
 
 
 def get_product_pricing(price_sheet_df, sku):

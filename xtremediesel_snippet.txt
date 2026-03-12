@@ -1,0 +1,24 @@
+p_tracker">!function(c,h,i,m,p){m=c.createElement(h),p=c.getElementsByTagName(h)[0],m.async=1,m.src=i,p.parentNode.insertBefore(m,p)}(document,"script","https://chimpstatic.com/mcjs-connected/js/users/abc2163e4b33a3de749fb2088/3be2677ab27c5d75aec5b27f0.js");</script><script type="text/javascript" data-resource-group="head_tag" data-resource-code="GTM-dataLayer">
+window.dataLayer = window.dataLayer || [];
+window.dataLayer.push({
+"canonicalUri": "\/xtreme-diesel-performance-xdp-search\u003Fq\u003D447635",
+"searchTerm": "447635",
+"perPage": "",
+"sortBy": "",
+"category": "",
+"brand": "",
+"event": "SRCH",
+"requestUri": "\/xtreme-diesel-performance-xdp-search\u003Fq\u003D447635",
+"pageType": "searchresults",
+"pageCode": "SRCH",
+"pageName": "",
+"userId": "0",
+"userEmail": "",
+"basketId": "provisional",
+"categoryCode": "",
+"categoryName": "",
+"productCode": "",
+"checkoutStep": "",
+});
+(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getEl

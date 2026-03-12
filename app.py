@@ -17,12 +17,17 @@ from project_paths import (
     ensure_output_folder
 )
 from price_sheets import find_and_load_price_sheet, get_product_pricing
-from scraper import scrape_product_data
+from scraper import (
+    load_vendors_config,
+    scrape_manufacturer_site,
+    scrape_competitor_site
+)
 from llm_helpers import analyze_product_data
 
 
 class AddProductFinderApp:
     """Main application class for AddProductFinder GUI."""
+    LAST_PROJECT_FILE = Path.home() / ".addproductfinder_last_project"
 
     def __init__(self, root):
         self.root = root
@@ -32,9 +37,14 @@ class AddProductFinderApp:
         self.project_root = None
         self.current_product_data = None
         self.current_output_folder = None
+        self.site_statuses = {}
+        self._site_status_total = 0
+        self._site_status_done = 0
+        self._status_hyperlink_tag_configured = False
+        self.site_label_refs = {}
 
-        # Show start screen
-        self.show_start_screen()
+        # Try to auto-open last project; fallback to start screen
+        self._try_open_last_project()
 
     def show_start_screen(self):
         """Display the initial project selection screen."""
@@ -94,6 +104,8 @@ class AddProductFinderApp:
                 # Open the priceSheets folder in Windows Explorer
                 webbrowser.open(price_sheets_folder)
 
+            # Remember project
+            self._save_last_project_path(project_root)
             self.show_main_screen()
         except Exception as e:
             messagebox.showerror("Error", f"Failed to create project:\n{str(e)}")
@@ -110,7 +122,7 @@ class AddProductFinderApp:
             return
 
         self.project_root = folder
-        messagebox.showinfo("Success", f"Opened project:\n{folder}")
+        self._save_last_project_path(folder)
         self.show_main_screen()
 
     def show_main_screen(self):
@@ -157,6 +169,19 @@ class AddProductFinderApp:
         self.progress_label = ttk.Label(input_frame, text="", foreground="blue")
         self.progress_label.grid(row=3, column=2, sticky=tk.W, pady=10, padx=5)
 
+        # Inline scrape progress (no text area)
+        progress_frame = ttk.Frame(main_frame, padding="6 2 6 6")
+        progress_frame.pack(fill=tk.X, pady=(0, 10))
+
+        self.scrape_heading_label = ttk.Label(progress_frame, text="", foreground="blue")
+        self.scrape_heading_label.pack(anchor=tk.W)
+
+        self.scrape_sites_frame = ttk.Frame(progress_frame)
+        self.scrape_sites_frame.pack(fill=tk.X, pady=(2, 4))
+
+        self.progress_bar = ttk.Progressbar(progress_frame, mode="determinate", maximum=1, value=0)
+        self.progress_bar.pack(fill=tk.X)
+
         # === MIDDLE SECTION: Results ===
         results_frame = ttk.Frame(main_frame)
         results_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
@@ -165,16 +190,9 @@ class AddProductFinderApp:
         left_frame = ttk.LabelFrame(results_frame, text="Product Status", padding="10")
         left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
 
-        ttk.Label(left_frame, text="Manufacturer:").pack(anchor=tk.W)
-        self.manufacturer_label = ttk.Label(left_frame, text="—", font=("Arial", 10, "bold"))
-        self.manufacturer_label.pack(anchor=tk.W, pady=(0, 10))
 
-        ttk.Label(left_frame, text="Overall Status:").pack(anchor=tk.W)
-        self.status_label = ttk.Label(left_frame, text="—", font=("Arial", 12, "bold"), foreground="gray")
-        self.status_label.pack(anchor=tk.W, pady=(0, 5))
 
         self.reason_label = ttk.Label(left_frame, text="", wraplength=350, justify=tk.LEFT)
-        self.reason_label.pack(anchor=tk.W, pady=(0, 10))
 
         ttk.Label(left_frame, text="Source Checks:").pack(anchor=tk.W)
         self.sources_text = scrolledtext.ScrolledText(left_frame, height=15, width=45, state=tk.DISABLED)
@@ -270,23 +288,81 @@ class AddProductFinderApp:
             # Step 1: Load price sheet
             self._update_progress("Loading price sheet...")
             price_sheet_path = os.path.join(self.project_root, "priceSheets")
-            price_sheet_df = find_and_load_price_sheet(price_sheet_path, manufacturer)
+            price_sheet_df, price_sheet_file = find_and_load_price_sheet(price_sheet_path, manufacturer)
 
             # Allow analysis to continue even without price sheet
             if price_sheet_df is None:
                 print(f"[DEBUG] No price sheet found for {manufacturer}")
-                pricing_data = {"sku": sku, "found": False}
+                pricing_data = {"sku": sku, "found": False, "price_sheet_path": price_sheet_file}
             else:
                 pricing_data = get_product_pricing(price_sheet_df, sku)
+                pricing_data["price_sheet_path"] = price_sheet_file
                 print(f"[DEBUG] Pricing data loaded: {pricing_data}")
 
             # Step 2: Scrape web data
             self._update_progress("Scraping manufacturer and competitor sites...")
             config_path = os.path.join(self.project_root, "config", "vendors.json")
-            print(f"[DEBUG] Config path: {config_path}")
-            print(f"[DEBUG] Config exists: {os.path.exists(config_path)}")
+            vendors = load_vendors_config(config_path)
 
-            scraped_data = scrape_product_data(config_path, manufacturer, sku)
+            # Identify manufacturer vendor and competitors
+            manufacturer_vendor = None
+            competitor_vendors = []
+            for vendor in vendors:
+                if vendor["type"] == "manufacturer":
+                    if (vendor["name"].upper() == manufacturer.upper() or
+                        vendor["name"].upper() in manufacturer.upper() or
+                        manufacturer.upper() in vendor["name"].upper()):
+                        manufacturer_vendor = vendor
+                elif vendor["type"] == "competitor":
+                    competitor_vendors.append(vendor)
+
+            total_sites = (1 if manufacturer_vendor else 0) + len(competitor_vendors)
+            self._reset_site_status_display(total_sites)
+
+            scraped_data = {
+                "manufacturer_data": {},
+                "competitor_data": [],
+                "debug_info": {
+                    "config_path": config_path,
+                    "vendors_loaded": len(vendors),
+                    "manufacturer_searched": manufacturer
+                }
+            }
+
+            # Manufacturer scrape
+            if not manufacturer_vendor:
+                self._set_site_status(manufacturer, "No vendor config found", done=True)
+                scraped_data["manufacturer_data"] = {
+                    "error": f"No vendor configuration found for '{manufacturer}'"
+                }
+            else:
+                self._set_site_status(manufacturer_vendor["name"], "Finding product...")
+                mfg_data = scrape_manufacturer_site(manufacturer_vendor, sku)
+                scraped_data["manufacturer_data"] = mfg_data
+
+                if mfg_data.get("product_url"):
+                    self._set_site_status(manufacturer_vendor["name"], "Product found - scraping info...")
+                else:
+                    self._set_site_status(
+                        manufacturer_vendor["name"],
+                        mfg_data.get("error") or "Product not found",
+                        done=True
+                    )
+
+            # Competitor scrapes
+            for vendor in competitor_vendors:
+                self._set_site_status(vendor["name"], "Finding product...")
+                comp_data = scrape_competitor_site(vendor, sku)
+                scraped_data["competitor_data"].append(comp_data)
+
+                if comp_data.get("product_url"):
+                    self._set_site_status(vendor["name"], "Product found - checking details...", done=True)
+                else:
+                    self._set_site_status(
+                        vendor["name"],
+                        comp_data.get("error") or "Product not found",
+                        done=True
+                    )
             print(f"[DEBUG] Scraped data: {scraped_data}")
 
             # Step 3: Analyze with LLM helper (placeholder)
@@ -296,7 +372,8 @@ class AddProductFinderApp:
                 "sku": sku,
                 "manufacturer": manufacturer,
                 "pricing": pricing_data,
-                "scraped": scraped_data
+                "scraped": scraped_data,
+                "hydrated_tags_path": os.path.join(self.project_root, "config", "hydratedTags.xlsx")
             }
 
             analysis_result = analyze_product_data(combined_data)
@@ -327,31 +404,171 @@ class AddProductFinderApp:
         """Update progress label from background thread."""
         self.root.after(0, lambda: self.progress_label.config(text=message))
 
+    def _reset_site_status_display(self, total_sites):
+        """Initialize the per-site status view and progress bar."""
+        self.site_statuses = {}
+        self._site_status_total = max(total_sites, 1)
+        self._site_status_done = 0
+
+        def updater():
+            # Clear UI elements
+            self.scrape_heading_label.config(text="Scraping manufacturer and competitor sites:")
+            for child in self.scrape_sites_frame.winfo_children():
+                child.destroy()
+            self.site_label_refs = {}
+            self.progress_bar.config(maximum=self._site_status_total, value=0)
+        self.root.after(0, updater)
+
+    def _set_site_status(self, site, message, done=False, link=None):
+        """Update status line for a specific site."""
+        def updater():
+            self.site_statuses[site] = {
+                "message": message,
+                "done": done,
+                "link": link
+            }
+
+            # Build or update row widgets
+            if site not in self.site_label_refs:
+                row_frame = ttk.Frame(self.scrape_sites_frame)
+                row_frame.pack(fill=tk.X, anchor=tk.W)
+                text_label = ttk.Label(row_frame, text="", foreground="black")
+                text_label.pack(side=tk.LEFT, anchor=tk.W)
+                link_label = None
+                self.site_label_refs[site] = {
+                    "row": row_frame,
+                    "text": text_label,
+                    "link": link_label
+                }
+
+            entry = self.site_label_refs[site]
+
+            prefix = "[done]" if done else "[...]"
+            text = f"{prefix} {site} - {message}"
+            entry["text"].config(text=text, foreground="green" if done else "black")
+
+            # Link handling
+            if link:
+                if entry.get("link") is None:
+                    link_label = ttk.Label(entry["row"], text=" [images]", foreground="blue", cursor="hand2")
+                    link_label.pack(side=tk.LEFT, anchor=tk.W)
+                    link_label.bind("<Button-1>", lambda e, url=link: webbrowser.open(url))
+                    entry["link"] = link_label
+                else:
+                    entry["link"].config(text=" [images]")
+            else:
+                if entry.get("link"):
+                    entry["link"].destroy()
+                    entry["link"] = None
+
+            # Update progress bar
+            self._site_status_done = sum(1 for info in self.site_statuses.values() if info.get("done"))
+            self.progress_bar.config(value=self._site_status_done)
+
+        self.root.after(0, updater)
+
     def _analysis_complete(self):
         """Re-enable UI after analysis."""
         self.root.after(0, lambda: self.analyze_btn.config(state=tk.NORMAL))
         self.root.after(0, lambda: self.progress_label.config(text=""))
 
+    def _try_open_last_project(self):
+        """Attempt to auto-open the last project if still valid."""
+        last_path = self._load_last_project_path()
+        if last_path and os.path.exists(last_path):
+            is_valid, _ = validate_existing_project(last_path)
+            if is_valid:
+                self.project_root = last_path
+                self.show_main_screen()
+                return
+        # Fallback to start screen
+        self.show_start_screen()
+
+    def _load_last_project_path(self):
+        try:
+            if self.LAST_PROJECT_FILE.exists():
+                content = self.LAST_PROJECT_FILE.read_text(encoding="utf-8").strip()
+                return content or None
+        except Exception:
+            return None
+        return None
+
+    def _save_last_project_path(self, path_str):
+        try:
+            self.LAST_PROJECT_FILE.write_text(path_str, encoding="utf-8")
+        except Exception:
+            pass
+
     def _display_results(self, analysis_result, output_folder):
         """Display analysis results in the UI."""
-        # Manufacturer and status
-        self.manufacturer_label.config(text=analysis_result["manufacturer"])
-
         status = analysis_result["overall_status"]
-        status_color = {
-            "ACTIVE": "green",
-            "DISCONTINUED": "red",
-            "UNKNOWN": "orange"
-        }.get(status, "gray")
-        self.status_label.config(text=status, foreground=status_color)
-        self.reason_label.config(text=analysis_result["overall_reason"])
+        reason_text = analysis_result.get("overall_reason") or ""
+        self.reason_label.config(text=reason_text)
+        if reason_text.strip():
+            if not self.reason_label.winfo_manager():
+                self.reason_label.pack(anchor=tk.W, pady=(0, 2))
+        else:
+            if self.reason_label.winfo_manager():
+                self.reason_label.pack_forget()
 
         # Source checks
         self.sources_text.config(state=tk.NORMAL)
         self.sources_text.delete("1.0", tk.END)
+        self.sources_text.insert(tk.END, f"Overall Status: {status}\n\n")
+
         for site, info in analysis_result["competitor_statuses"].items():
             self.sources_text.insert(tk.END, f"{site}:\n")
             self.sources_text.insert(tk.END, f"  Status: {info['status']}\n")
+            # Price line if available
+            price = info.get("price")
+            if price not in (None, ""):
+                try:
+                    price_val = float(price)
+                    price_text = f"${price_val:,.2f}"
+                except Exception:
+                    price_text = str(price)
+                self.sources_text.insert(tk.END, f"  Price: {price_text}\n")
+
+            # Clickable link if available
+            product_url = info.get("product_url")
+            if product_url:
+                if not getattr(self, "_hyperlink_tag_configured", False):
+                    self.sources_text.tag_config("hyperlink", foreground="blue", underline=True)
+                    self._hyperlink_tag_configured = True
+
+                safe_tag_site = site.replace(" ", "_").replace("/", "_")
+                tag_name = f"link_{safe_tag_site}"
+                self.sources_text.insert(tk.END, "  Link: ")
+                self.sources_text.insert(tk.END, f"{product_url}\n", (tag_name, "hyperlink"))
+                # Bind click to open browser
+                self.sources_text.tag_bind(tag_name, "<Button-1>", lambda e, url=product_url: webbrowser.open(url))
+
+            # Price sheet details (only populated for manufacturer entry) — displayed as plain text
+            price_sheet = info.get("price_sheet") or {}
+            if price_sheet:
+                map_price = price_sheet.get("map")
+                msrp_price = price_sheet.get("msrp")
+                upc = price_sheet.get("upc")
+
+                if map_price not in (None, ""):
+                    try:
+                        map_val = float(map_price)
+                        map_text = f"${map_val:,.2f}"
+                    except Exception:
+                        map_text = str(map_price)
+                    self.sources_text.insert(tk.END, f"  MAP Price: {map_text}\n")
+
+                if msrp_price not in (None, ""):
+                    try:
+                        msrp_val = float(msrp_price)
+                        msrp_text = f"${msrp_val:,.2f}"
+                    except Exception:
+                        msrp_text = str(msrp_price)
+                    self.sources_text.insert(tk.END, f"  MSRP: {msrp_text}\n")
+
+                if upc not in (None, ""):
+                    self.sources_text.insert(tk.END, f"  UPC: {upc}\n")
+
             self.sources_text.insert(tk.END, f"  Reason: {info['reason']}\n\n")
         self.sources_text.config(state=tk.DISABLED)
 
@@ -370,6 +587,16 @@ class AddProductFinderApp:
         self.open_folder_btn.config(state=tk.NORMAL)
         self.copy_desc_btn.config(state=tk.NORMAL)
         self.copy_tags_btn.config(state=tk.NORMAL)
+
+        # Mark manufacturer as finished with images link, then refresh progress bar
+        manufacturer_name = analysis_result.get("manufacturer")
+        images_folder = os.path.join(output_folder, "images")
+        self._set_site_status(
+            manufacturer_name,
+            "Info saved - images folder",
+            done=True,
+            link=images_folder if os.path.exists(images_folder) else None
+        )
 
     def open_output_folder(self):
         """Open the output folder in Windows Explorer."""

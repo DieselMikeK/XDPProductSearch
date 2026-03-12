@@ -30,6 +30,15 @@ except Exception as e:
     SELENIUM_AVAILABLE = False
     print(f"[SCRAPER] Selenium import error: {e}. JavaScript-rendered content may not be extracted.")
 
+# Try to import undetected-chromedriver for advanced bot detection bypass
+try:
+    import undetected_chromedriver as uc
+    UNDETECTED_CHROME_AVAILABLE = True
+    print("[SCRAPER] undetected-chromedriver loaded - advanced bot detection bypass enabled")
+except ImportError:
+    UNDETECTED_CHROME_AVAILABLE = False
+    print("[SCRAPER] undetected-chromedriver not available - using standard Selenium")
+
 
 # Configure requests with a user agent to avoid blocks
 HEADERS = {
@@ -40,9 +49,13 @@ HEADERS = {
 TIMEOUT = 15
 
 
-def create_selenium_driver():
+def create_selenium_driver(headless=True, stealth_mode=False):
     """
-    Create a headless Chrome WebDriver for Selenium scraping.
+    Create a Chrome WebDriver for Selenium scraping.
+
+    Args:
+        headless: Run in headless mode (default True)
+        stealth_mode: Use anti-detection measures for sites with bot protection (default False)
 
     Returns:
         WebDriver instance
@@ -52,17 +65,73 @@ def create_selenium_driver():
 
     # Configure Chrome options
     chrome_options = Options()
-    chrome_options.add_argument("--headless")  # Run in background
+
+    if headless:
+        chrome_options.add_argument("--headless")  # Run in background
+
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--window-size=1920,1080")
     chrome_options.add_argument(f"user-agent={HEADERS['User-Agent']}")
+
+    if stealth_mode:
+        # Anti-detection measures for sites with strong bot protection
+        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        chrome_options.add_experimental_option('useAutomationExtension', False)
+
+        # Add realistic browser preferences
+        prefs = {
+            "profile.default_content_setting_values.notifications": 2,
+            "credentials_enable_service": False,
+            "profile.password_manager_enabled": False
+        }
+        chrome_options.add_experimental_option("prefs", prefs)
 
     # Create service with ChromeDriverManager
     service = Service(ChromeDriverManager().install())
 
     # Create driver
     driver = webdriver.Chrome(service=service, options=chrome_options)
+    driver.set_page_load_timeout(30)
+
+    if stealth_mode:
+        # Remove navigator.webdriver flag
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": """
+                Object.defineProperty(navigator, 'webdriver', {
+                    get: () => undefined
+                });
+            """
+        })
+
+    return driver
+
+
+def create_undetected_driver(headless=False):
+    """
+    Create an undetected Chrome WebDriver for bypassing advanced bot detection.
+    Uses undetected-chromedriver which is specifically designed to avoid detection.
+
+    Args:
+        headless: Run in headless mode (default False, not recommended for bot detection)
+
+    Returns:
+        Undetected WebDriver instance
+    """
+    if not UNDETECTED_CHROME_AVAILABLE:
+        raise RuntimeError("undetected-chromedriver is not available")
+
+    options = uc.ChromeOptions()
+    options.add_argument("--window-size=1920,1080")
+
+    if headless:
+        options.add_argument("--headless=new")
+
+    # Create undetected driver with automatic version detection
+    # use_subprocess=True helps with stability on some systems
+    driver = uc.Chrome(options=options, use_subprocess=True)
     driver.set_page_load_timeout(30)
 
     return driver
@@ -83,6 +152,144 @@ def load_vendors_config(config_path):
 
     with open(config_path, 'r') as f:
         return json.load(f)
+
+
+def _scrape_xtremediesel_via_api(sku, base_url):
+    """
+    XtremeDiesel renders results via a Searchspring JSON API (shadow DOM never paints).
+    Hit the API directly to get the product URL, then optionally fetch the product page.
+    """
+    site_id = "k72wrs"  # Discovered from search page preconnect: k72wrs.a.searchspring.io
+    api_url = f"https://{site_id}.a.searchspring.io/api/search/search.json"
+    params = {
+        "q": sku,
+        "siteId": site_id,
+        "resultsFormat": "native",
+        "resultsPerPage": 10
+    }
+
+    try:
+        print(f"[XTREME] Fetching Searchspring API: {api_url} params={params}")
+        resp = requests.get(
+            api_url,
+            params=params,
+            headers={**HEADERS, "Accept": "application/json"},
+            timeout=TIMEOUT
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        print(f"[XTREME] Search API request failed: {e}")
+        return None
+
+    results = data.get("results") or data.get("result") or []
+    if not results:
+        print("[XTREME] No results returned from Searchspring API")
+        return None
+
+    sku_upper = sku.upper()
+
+    def candidate_values(item):
+        """Collect possible SKU-like fields from a result item."""
+        candidates = []
+        keys = [
+            "sku", "code", "mfg_sku", "mfg_part_number",
+            "partnumber", "partNumber", "mpn", "id"
+        ]
+
+        for key in keys:
+            val = item.get(key)
+            if val:
+                candidates.append(str(val))
+
+        attrs = item.get("attributes") or {}
+        for key in keys:
+            val = attrs.get(key) or attrs.get(key.upper()) or attrs.get(key.lower())
+            if val:
+                candidates.append(str(val))
+
+        mappings = item.get("mappings") or {}
+        if isinstance(mappings, dict):
+            core = mappings.get("core") or {}
+            if isinstance(core, dict):
+                for key in keys:
+                    val = core.get(key)
+                    if val:
+                        candidates.append(str(val))
+
+        return candidates
+
+    best = None
+    for item in results:
+        vals = candidate_values(item)
+        if any(sku_upper in v.upper() for v in vals):
+            best = item
+            break
+
+    if best is None:
+        best = results[0]
+        print("[XTREME] Exact SKU match not found, using first result from API")
+
+    product_url = best.get("url") or best.get("link") or best.get("productUrl")
+    if product_url:
+        product_url = urljoin(base_url, product_url)
+
+    title = best.get("name") or best.get("title")
+    raw_price = (
+        best.get("price")
+        or best.get("salePrice")
+        or best.get("msrp")
+        or best.get("priceSale")
+    )
+
+    availability = None
+    available_field = best.get("availability") or best.get("available") or best.get("inStock")
+    if isinstance(available_field, bool):
+        availability = "IN_STOCK" if available_field else "OUT_OF_STOCK"
+    elif isinstance(available_field, str):
+        if available_field.lower() in ["in_stock", "instock", "available", "true", "yes"]:
+            availability = "IN_STOCK"
+        elif available_field.lower() in ["out_of_stock", "unavailable", "false", "no"]:
+            availability = "OUT_OF_STOCK"
+
+    # Optionally enrich with product page HTML
+    if product_url:
+        try:
+            product_resp = requests.get(
+                product_url,
+                headers={**HEADERS, "Accept": "text/html,application/xhtml+xml"},
+                timeout=TIMEOUT
+            )
+            product_resp.raise_for_status()
+            product_soup = BeautifulSoup(product_resp.text, "html.parser")
+
+            title_from_page = extract_title(product_soup)
+            if title_from_page:
+                title = title_from_page
+
+            price_from_page = extract_price(product_soup)
+            if price_from_page:
+                raw_price = raw_price or price_from_page
+
+            availability_from_page = extract_availability(product_soup)
+            if availability_from_page:
+                availability = availability_from_page
+        except Exception as e:
+            print(f"[XTREME] Failed to enrich from product page: {e}")
+
+    # If we found a URL, default to IN_STOCK to signal presence even if availability was unclear
+    if product_url and not availability:
+        availability = "IN_STOCK"
+
+    result = {
+        "product_url": product_url,
+        "title": title,
+        "price": raw_price,
+        "availability": availability,
+    }
+
+    print(f"[XTREME] API result -> URL: {product_url}, title: {title}, price: {raw_price}, availability: {availability}")
+    return result
 
 
 def scrape_product_data(config_path, manufacturer, sku):
@@ -264,6 +471,7 @@ def scrape_manufacturer_site(vendor, sku):
 def scrape_competitor_site(vendor, sku):
     """
     Scrape a competitor's product listing.
+    Uses Selenium with stealth mode for sites with strong bot protection (e.g., XtremeDiesel).
 
     Args:
         vendor: Vendor configuration dict
@@ -279,60 +487,292 @@ def scrape_competitor_site(vendor, sku):
         "title": None,
         "availability": None,
         "price": None,
+        "fitment_html": None,
         "error": None
     }
 
-    try:
-        # Add a small delay to avoid rate limiting
-        time.sleep(1)
+    # Check if this vendor needs Selenium (XtremeDiesel has strong bot protection)
+    use_selenium = vendor["name"].lower() == "xtremediesel"
 
-        # Enhanced headers to avoid bot detection
-        enhanced_headers = HEADERS.copy()
-        enhanced_headers.update({
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.5',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'DNT': '1',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1'
-        })
+    if use_selenium and not SELENIUM_AVAILABLE:
+        result["error"] = "Selenium required but not available"
+        print(f"[COMPETITOR ERROR] {result['error']}")
+        return result
 
-        print(f"[COMPETITOR] Searching {vendor['name']}: {result['search_url']}")
-
-        # Step 1: Search for product
-        search_response = requests.get(result["search_url"], headers=enhanced_headers, timeout=TIMEOUT)
-        search_response.raise_for_status()
-        print(f"[COMPETITOR] Got response from {vendor['name']}, status: {search_response.status_code}")
-        search_soup = BeautifulSoup(search_response.text, 'html.parser')
-
-        # Step 2: Find product link
-        product_url = find_product_link(
-            search_soup,
-            vendor["base_url"],
-            sku,
-            vendor.get("product_page_hint", "")
-        )
-
-        if not product_url:
-            result["error"] = "Product not found"
-            print(f"[COMPETITOR] {vendor['name']}: {result['error']}")
+    # For XtremeDiesel, try Searchspring JSON API first (bypasses shadow DOM entirely)
+    if use_selenium:
+        api_result = _scrape_xtremediesel_via_api(sku, vendor["base_url"])
+        if api_result and api_result.get("product_url"):
+            print("[COMPETITOR] XtremeDiesel resolved via Searchspring API (no DOM scraping needed)")
+            result.update(api_result)
             return result
 
-        result["product_url"] = product_url
-        print(f"[COMPETITOR] Found product on {vendor['name']}: {product_url}")
+    driver = None
 
-        # Step 3: Scrape product page
-        time.sleep(1)  # Small delay before fetching product page
-        product_response = requests.get(product_url, headers=enhanced_headers, timeout=TIMEOUT)
-        product_response.raise_for_status()
-        product_soup = BeautifulSoup(product_response.text, 'html.parser')
+    try:
+        if use_selenium:
+            # Use undetected-chromedriver for XtremeDiesel to bypass bot detection
+            print(f"[COMPETITOR] Using undetected Chrome for {vendor['name']}")
+            if UNDETECTED_CHROME_AVAILABLE:
+                try:
+                    driver = create_undetected_driver(headless=False)
+                    print(f"[COMPETITOR] Successfully created undetected Chrome driver")
+                except Exception as e:
+                    print(f"[COMPETITOR] Failed to create undetected driver: {e}")
+                    print(f"[COMPETITOR] Falling back to standard Selenium with stealth mode")
+                    driver = create_selenium_driver(headless=False, stealth_mode=True)
+            else:
+                print(f"[COMPETITOR] undetected-chromedriver not available, using standard Selenium")
+                driver = create_selenium_driver(headless=False, stealth_mode=True)
 
-        # Extract data
-        result["title"] = extract_title(product_soup)
-        result["availability"] = extract_availability(product_soup)
-        result["price"] = extract_price(product_soup)
+            # Step 1: Navigate to search page with human-like behavior
+            print(f"[COMPETITOR] Navigating to: {result['search_url']}")
+            driver.get(result["search_url"])
 
-        print(f"[COMPETITOR] {vendor['name']} - Title: {result['title']}, Availability: {result['availability']}")
+            # Wait for page to load and check what we have
+            time.sleep(3)
+
+            # Step 2: Find product link
+            # XtremeDiesel uses custom elements that load via JavaScript
+            product_url = None
+
+            print(f"[COMPETITOR] Looking for x-product-card elements...")
+            try:
+                # First check what elements exist on the page
+                initial_check = """
+                return {
+                    hasXSearch: !!document.querySelector('x-search'),
+                    hasSearchWrapper: !!document.querySelector('#js-search-results-wrapper'),
+                    productCards: document.querySelectorAll('x-product-card').length,
+                    bodyHTML: document.body.innerHTML.substring(0, 500)
+                };
+                """
+                initial_state = driver.execute_script(initial_check)
+                print(f"[COMPETITOR] Initial state - x-search exists: {initial_state.get('hasXSearch')}")
+                print(f"[COMPETITOR] Initial state - search wrapper exists: {initial_state.get('hasSearchWrapper')}")
+                print(f"[COMPETITOR] Initial state - product cards: {initial_state.get('productCards')}")
+
+                # Wait a bit for the page to fully load (no scrolling needed)
+                print(f"[COMPETITOR] Waiting for page to fully load...")
+                time.sleep(2)
+
+                # Check for x-product-card elements directly in the DOM
+                card_check_script = """
+                const productCards = document.querySelectorAll('x-product-card');
+                return productCards.length;
+                """
+                card_count = driver.execute_script(card_check_script)
+                print(f"[COMPETITOR] Found {card_count} x-product-card elements in DOM")
+
+                # Use JavaScript to directly access x-product-card elements and their attributes
+                # This works with Shadow DOM because we're querying the actual elements, not parsing HTML
+                if card_count > 0:
+                    print(f"[COMPETITOR] Accessing x-product-card elements via JavaScript...")
+                    # Get all product cards and find the one with matching SKU
+                    js_script = f"""
+                    const productCards = document.querySelectorAll('x-product-card');
+                    const results = [];
+
+                    for (let card of productCards) {{
+                        const cardSku = card.getAttribute('sku');
+                        const cardLink = card.getAttribute('link');
+                        const cardName = card.getAttribute('name');
+
+                        results.push({{
+                            sku: cardSku,
+                            link: cardLink,
+                            name: cardName
+                        }});
+
+                        if (cardSku === '{sku}') {{
+                            return {{found: true, link: cardLink, name: cardName}};
+                        }}
+                    }}
+
+                    return {{found: false, cards: results}};
+                    """
+
+                    result_data = driver.execute_script(js_script)
+
+                    if result_data.get('found'):
+                        product_url = result_data.get('link')
+                        print(f"[COMPETITOR] Found matching product: {result_data.get('name')}")
+                        print(f"[COMPETITOR] Product URL: {product_url}")
+                    else:
+                        # SKU not found, but log what we did find
+                        cards = result_data.get('cards', [])
+                        print(f"[COMPETITOR] SKU {sku} not found in {len(cards)} cards")
+                        if cards:
+                            print(f"[COMPETITOR] Available cards:")
+                            for idx, card in enumerate(cards[:5]):
+                                print(f"[COMPETITOR]   Card {idx+1}: SKU={card.get('sku')}, Name={card.get('name', '')[:50]}")
+                else:
+                    print(f"[COMPETITOR] No x-product-card elements found via querySelectorAll")
+                    print(f"[COMPETITOR] This might be a Shadow DOM issue or the page hasn't loaded properly")
+
+                # DEBUG: Keep browser open for inspection only if we didn't find the product
+                if not product_url:
+                    screenshot_path = "xtremediesel_debug.png"
+                    driver.save_screenshot(screenshot_path)
+                    print(f"[COMPETITOR] Screenshot saved to: {screenshot_path}")
+
+                    print(f"\n[COMPETITOR] ============================================")
+                    print(f"[COMPETITOR] BROWSER WINDOW IS OPEN FOR INSPECTION")
+                    print(f"[COMPETITOR] Please inspect the page to verify HTML structure")
+                    print(f"[COMPETITOR] Press ENTER in this terminal when done...")
+                    print(f"[COMPETITOR] ============================================\n")
+                    input("Press ENTER to continue...")
+
+                # If we found the URL from DOM, skip the fallback search
+                if not product_url:
+                    # Now try to find the product with matching SKU
+                    js_script = f"""
+                // Look for x-product-card elements directly in the DOM
+                const productCards = document.querySelectorAll('x-product-card');
+                console.log('Found', productCards.length, 'product cards in DOM');
+
+                for (let card of productCards) {{
+                    const cardSku = card.getAttribute('sku');
+                    const cardLink = card.getAttribute('link');
+                    const cardName = card.getAttribute('name');
+                    console.log('Card SKU:', cardSku, 'Link:', cardLink);
+
+                    if (cardSku === '{sku}' && cardLink) {{
+                        console.log('Match found! Returning link:', cardLink);
+                        return cardLink;
+                    }}
+                }}
+
+                console.log('No matching SKU found');
+                return null;
+                """
+
+                    product_url = driver.execute_script(js_script)
+
+                    if product_url:
+                        print(f"[COMPETITOR] Found product link in DOM: {product_url}")
+
+                if not product_url:
+                    print(f"[COMPETITOR] No product found in Shadow DOM, trying standard HTML...")
+                    # Fallback: parse regular HTML
+                    page_source = driver.page_source
+                    search_soup = BeautifulSoup(page_source, 'html.parser')
+                    product_url = find_product_link(
+                        search_soup,
+                        vendor["base_url"],
+                        sku,
+                        vendor.get("product_page_hint", "")
+                    )
+
+            except Exception as e:
+                print(f"[COMPETITOR] Shadow DOM access failed: {e}")
+                print(f"[COMPETITOR] Trying standard HTML parsing...")
+                page_source = driver.page_source
+                search_soup = BeautifulSoup(page_source, 'html.parser')
+                product_url = find_product_link(
+                    search_soup,
+                    vendor["base_url"],
+                    sku,
+                    vendor.get("product_page_hint", "")
+                )
+
+            if not product_url:
+                result["error"] = "Product not found"
+                print(f"[COMPETITOR] {vendor['name']}: {result['error']}")
+                return result
+
+            result["product_url"] = product_url
+            print(f"[COMPETITOR] Found product on {vendor['name']}: {product_url}")
+
+            # Step 3: Navigate to product page with human-like behavior
+            time.sleep(2)  # Pause like a human would
+            driver.get(product_url)
+            time.sleep(3)
+
+            # Scroll on product page
+            driver.execute_script("window.scrollTo(0, 400);")
+            time.sleep(1)
+
+            # Get product page source
+            product_source = driver.page_source
+            product_soup = BeautifulSoup(product_source, 'html.parser')
+
+            # Extract data
+            result["title"] = extract_title(product_soup)
+            result["availability"] = extract_availability(product_soup)
+            result["price"] = extract_price(product_soup)
+            result["fitment_html"] = extract_fitment(product_soup)
+            result["fitment_html"] = extract_fitment(product_soup)
+
+            print(f"[COMPETITOR] {vendor['name']} - Title: {result['title']}, Availability: {result['availability']}")
+
+        else:
+            # Use requests for other competitors
+            time.sleep(1)
+
+            # Use a session to maintain cookies like a real browser
+            session = requests.Session()
+
+            # Very realistic Chrome 131 headers to avoid bot detection
+            enhanced_headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Accept-Encoding': 'gzip, deflate, br, zstd',
+                'DNT': '1',
+                'Connection': 'keep-alive',
+                'Upgrade-Insecure-Requests': '1',
+                'Sec-Fetch-Dest': 'document',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none',
+                'Sec-Fetch-User': '?1',
+                'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                'sec-ch-ua-mobile': '?0',
+                'sec-ch-ua-platform': '"Windows"',
+                'Cache-Control': 'max-age=0'
+            }
+
+            print(f"[COMPETITOR] Searching {vendor['name']}: {result['search_url']}")
+
+            # Step 1: Search for product
+            search_response = session.get(result["search_url"], headers=enhanced_headers, timeout=TIMEOUT)
+            search_response.raise_for_status()
+            print(f"[COMPETITOR] Got response from {vendor['name']}, status: {search_response.status_code}")
+            search_soup = BeautifulSoup(search_response.text, 'html.parser')
+
+            # Step 2: Find product link
+            product_url = find_product_link(
+                search_soup,
+                vendor["base_url"],
+                sku,
+                vendor.get("product_page_hint", "")
+            )
+
+            if not product_url:
+                result["error"] = "Product not found"
+                print(f"[COMPETITOR] {vendor['name']}: {result['error']}")
+                return result
+
+            result["product_url"] = product_url
+            print(f"[COMPETITOR] Found product on {vendor['name']}: {product_url}")
+
+            # Step 3: Scrape product page (use same session to maintain cookies)
+            time.sleep(1)  # Small delay before fetching product page
+
+            # Update headers for navigation from search to product page
+            enhanced_headers['Sec-Fetch-Site'] = 'same-origin'
+            enhanced_headers['Referer'] = result["search_url"]
+
+            product_response = session.get(product_url, headers=enhanced_headers, timeout=TIMEOUT)
+            product_response.raise_for_status()
+            product_soup = BeautifulSoup(product_response.text, 'html.parser')
+
+            # Extract data
+            result["title"] = extract_title(product_soup)
+            result["availability"] = extract_availability(product_soup)
+            result["price"] = extract_price(product_soup)
+
+            print(f"[COMPETITOR] {vendor['name']} - Title: {result['title']}, Availability: {result['availability']}")
 
     except requests.HTTPError as e:
         if e.response.status_code == 403:
@@ -347,6 +787,15 @@ def scrape_competitor_site(vendor, sku):
     except Exception as e:
         result["error"] = f"Parsing error: {str(e)}"
         print(f"[COMPETITOR ERROR] {result['error']}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        # Clean up Selenium driver
+        if driver:
+            try:
+                driver.quit()
+            except:
+                pass
 
     return result
 
@@ -368,9 +817,11 @@ def find_product_link(soup, base_url, sku, hint):
     print(f"[LINK_FINDER] Looking for product link with SKU '{sku}' and hint '{hint}'")
 
     candidates = []
+    all_links = soup.find_all('a', href=True)
+    print(f"[LINK_FINDER] Found {len(all_links)} total links on page")
 
     # Look for links containing the SKU or in product sections
-    for link in soup.find_all('a', href=True):
+    for link in all_links:
         href = link['href']
         full_url = urljoin(base_url, href)
         href_lower = href.lower()
@@ -382,24 +833,43 @@ def find_product_link(soup, base_url, sku, hint):
         if any(pattern in href_lower for pattern in skip_patterns):
             continue
 
-        # Priority 1: Link text or nearby text contains the SKU
+        # Get link context
         link_text = link.get_text(strip=True)
         parent_text = link.parent.get_text(strip=True) if link.parent else ""
 
+        # Check all HTML attributes for SKU (data-sku, data-product-id, etc.)
+        link_attrs_str = ' '.join([f"{k}={v}" for k, v in link.attrs.items() if isinstance(v, str)])
+
+        # Priority 1: Link text or nearby text contains the SKU
         if sku_lower in link_text.lower() or sku_lower in parent_text.lower():
-            # And the URL looks like a product page (contains hint)
+            # If we have a hint, prefer links with the hint
             if hint and hint.lower() in href_lower:
                 print(f"[LINK_FINDER] High priority match (SKU in text + hint in URL): {full_url}")
                 candidates.append(('high', full_url, link_text))
                 continue
+            else:
+                # No hint or hint not in URL, but SKU is in text - still a good match
+                print(f"[LINK_FINDER] Medium-high priority match (SKU in text): {full_url}")
+                candidates.append(('medium-high', full_url, link_text))
+                continue
 
-        # Priority 2: SKU appears in the URL itself
-        if sku_lower in href_lower and hint and hint.lower() in href_lower:
-            print(f"[LINK_FINDER] Medium priority match (SKU in URL + hint): {full_url}")
+        # Priority 2: SKU appears in HTML attributes (data-sku, etc.)
+        if sku_lower in link_attrs_str.lower():
+            print(f"[LINK_FINDER] Medium priority match (SKU in attributes): {full_url}")
             candidates.append(('medium', full_url, link_text))
             continue
 
-        # Priority 3: URL matches the hint pattern and looks like a product detail page
+        # Priority 3: SKU appears in the URL itself
+        if sku_lower in href_lower:
+            if hint and hint.lower() in href_lower:
+                print(f"[LINK_FINDER] Medium priority match (SKU in URL + hint): {full_url}")
+                candidates.append(('medium', full_url, link_text))
+            else:
+                print(f"[LINK_FINDER] Medium-low priority match (SKU in URL): {full_url}")
+                candidates.append(('medium-low', full_url, link_text))
+            continue
+
+        # Priority 4: URL matches the hint pattern and looks like a product detail page
         # (not just a category page like "/products/")
         if hint and hint.lower() in href_lower:
             # Make sure it's not just the category page - should have more path segments
@@ -414,13 +884,30 @@ def find_product_link(soup, base_url, sku, hint):
 
     # Return best candidate
     if candidates:
-        # Sort by priority (high > medium > low) and return first
-        candidates.sort(key=lambda x: {'high': 0, 'medium': 1, 'low': 2}[x[0]])
+        # Sort by priority (high > medium-high > medium > medium-low > low)
+        priority_order = {'high': 0, 'medium-high': 1, 'medium': 2, 'medium-low': 3, 'low': 4}
+        candidates.sort(key=lambda x: priority_order.get(x[0], 99))
         best = candidates[0]
         print(f"[LINK_FINDER] Selected: {best[1]} (priority: {best[0]}, text: '{best[2][:50]}')")
         return best[1]
 
-    print(f"[LINK_FINDER] No product link found")
+    # If no candidates found, print debug info about what links we saw
+    print(f"[LINK_FINDER] No product link found. Showing first 10 non-skipped links for debugging:")
+    debug_count = 0
+    for link in all_links[:30]:  # Check first 30 links
+        href = link['href']
+        href_lower = href.lower()
+        skip_patterns = ['javascript:', 'mailto:', '#', '/cart', '/checkout', '/account',
+                        '/login', '/search', '/category', '/categories', '?page=', '?sort=']
+        if any(pattern in href_lower for pattern in skip_patterns):
+            continue
+
+        link_text = link.get_text(strip=True)[:50]
+        print(f"[LINK_FINDER DEBUG] Link {debug_count + 1}: {urljoin(base_url, href)} | Text: '{link_text}'")
+        debug_count += 1
+        if debug_count >= 10:
+            break
+
     return None
 
 
